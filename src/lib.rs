@@ -472,7 +472,7 @@ impl Heatmap {
     /// Constructs a linear-light HDR image by boosting the SDR colours according to
     /// each pixel's float intensity, then uses `jpegli::ultrahdr::encode_ultrahdr`
     /// to produce the final file with embedded gain map.
-    pub fn encode_ultrahdr_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+    pub fn encode_ultrahdr_jpeg(&self, quality: u8, hdr_boost: f32) -> Result<Vec<u8>> {
         let image_size = self.image_size();
         let float_data = self.get_float_data()?;
         let rgba_data = self.get_rgba_data()?;
@@ -488,7 +488,7 @@ impl Heatmap {
             let a = rgba_data[i * 4 + 3] as f32 / 255.0;
 
             let fv = float_data[i];
-            let boost = if fv < 0.0 { 1.0 } else { 1.0 + fv * 3.0 };
+            let boost = if fv < 0.0 { 1.0 } else { 1.0 + fv * (hdr_boost - 1.0) };
 
             hdr_f32.extend_from_slice(&(r * boost).to_le_bytes());
             hdr_f32.extend_from_slice(&(g * boost).to_le_bytes());
@@ -506,9 +506,16 @@ impl Heatmap {
         )
         .map_err(|e| anyhow!("Failed to create HDR image: {}", e))?;
 
+        let (min_boost, max_boost) = if hdr_boost < 1.0 {
+            (hdr_boost, 1.0)
+        } else {
+            (1.0, hdr_boost)
+        };
+
         let gain_config = GainMapConfig {
-            max_content_boost: 4.0,
-            hdr_capacity_max: 4.0,
+            min_content_boost: min_boost,
+            max_content_boost: max_boost,
+            hdr_capacity_max: max_boost,
             scale_factor: 1,
             ..GainMapConfig::default()
         };
@@ -529,7 +536,7 @@ impl Heatmap {
         Ok(jpeg)
     }
 
-    pub fn save(&self, filename: &str) -> Result<(), anyhow::Error> {
+    pub fn save(&self, filename: &str, hdr_boost: f32) -> Result<(), anyhow::Error> {
         let ext = std::path::Path::new(filename)
             .extension()
             .and_then(|e| e.to_str())
@@ -538,7 +545,7 @@ impl Heatmap {
 
         match ext.as_str() {
             "jpg" | "jpeg" => {
-                let jpeg_bytes = self.encode_ultrahdr_jpeg(85)?;
+                let jpeg_bytes = self.encode_ultrahdr_jpeg(85, hdr_boost)?;
                 std::fs::write(filename, jpeg_bytes)
                     .context(format!("Failed to write JPEG to {}", filename))?;
             }
@@ -760,7 +767,7 @@ mod tests {
     fn test_ultrahdr_jpeg_valid() {
         let mut hm = make_heatmap(24);
         hm.process_input_from_string("10.0.0.0/8 1\n192.168.0.0/16 5\n").unwrap();
-        let jpeg = hm.encode_ultrahdr_jpeg(85).unwrap();
+        let jpeg = hm.encode_ultrahdr_jpeg(85, 4.0).unwrap();
         // JPEG SOI marker
         assert!(jpeg.len() > 2, "JPEG output too short");
         assert_eq!(jpeg[0], 0xFF, "Missing JPEG SOI byte 0");

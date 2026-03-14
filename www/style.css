@@ -292,6 +292,16 @@ main {
     color: #fff;
 }
 
+.render-badge.webgl {
+    background: #5c6bc0;
+    color: #fff;
+}
+
+.render-badge a {
+    color: inherit;
+    text-decoration: underline;
+}
+
 .exposure-group {
     flex-direction: row;
     align-items: center;
@@ -303,6 +313,12 @@ main {
     font-weight: 600;
     color: #555;
     font-size: 0.9rem;
+}
+
+.exposure-group label span {
+    display: inline-block;
+    width: 2.5em;
+    text-align: right;
 }
 
 .exposure-group input[type="range"] {

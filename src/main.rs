@@ -63,6 +63,9 @@ pub struct Args {
 
     #[arg(long, help = "Value mode: scaled (default), raw, or categorical", default_value = "scaled")]
     value_mode: ValueMode,
+
+    #[arg(long, help = "HDR peak brightness boost for JPEG output (1.0 = no boost)", default_value = "4.0")]
+    hdr_boost: f32,
 }
 
 fn main() -> Result<()> {
@@ -105,7 +108,7 @@ fn main() -> Result<()> {
         None,
     );
     heatmap.process_input()?;
-    heatmap.save(&output_file)?;
+    heatmap.save(&output_file, args.hdr_boost)?;
 
     Ok(())
 }

@@ -168,12 +168,13 @@ pub fn generate_heatmap_jpeg_hdr(
     value_mode: &str,
     separator: Option<String>,
     quality: u8,
+    hdr_boost: f32,
 ) -> Result<Vec<u8>, JsValue> {
     let heatmap = build_heatmap(
         input_data, curve_type, min_value, max_value,
         accumulate, bits_per_pixel, colour_scale, value_mode, separator,
     )?;
 
-    heatmap.encode_ultrahdr_jpeg(quality)
+    heatmap.encode_ultrahdr_jpeg(quality, hdr_boost)
         .map_err(|e| JsValue::from_str(&format!("Failed to encode Ultra HDR JPEG: {}", e)))
 }

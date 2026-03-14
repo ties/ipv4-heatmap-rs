@@ -8,6 +8,7 @@ let glProgram = null;
 let glDataTexture = null;
 let glColormapTexture = null;
 let glVao = null;
+let canvasHDR = false; // true if HDR display pipeline is active
 
 // Cached state for re-rendering without recomputation
 let cachedFloatData = null;
@@ -38,6 +39,8 @@ const elements = {
     dataFile: document.getElementById('data-file'),
     dataTextarea: document.getElementById('data-textarea'),
     separatorSelect: document.getElementById('separator'),
+    urlInputGroup: document.getElementById('url-input-group'),
+    dataUrlInput: document.getElementById('data-url'),
     exposureSlider: document.getElementById('exposure-slider'),
     exposureValue: document.getElementById('exposure-value'),
     exposureControl: document.getElementById('exposure-control'),
@@ -66,21 +69,52 @@ uniform float u_exposure;
 void main() {
     float value = texture(u_dataTexture, v_texCoord).r;
     if (value < 0.0) { fragColor = vec4(0.0); return; }
-    float exposed = clamp(value * u_exposure, 0.0, 1.0);
-    vec4 color = texture(u_colormapTexture, vec2(exposed, 0.5));
-    // Reinhard tone mapping
-    vec3 mapped = color.rgb / (color.rgb + vec3(1.0));
-    fragColor = vec4(mapped, color.a);
+    float idx = clamp(value, 0.0, 1.0);
+    vec4 color = texture(u_colormapTexture, vec2(idx, 0.5));
+    fragColor = vec4(color.rgb * u_exposure, color.a);
 }`;
 
 function initWebGL2() {
+    canvasHDR = false;
+
+    // Detect HDR display capability
+    const hdrDisplay = window.matchMedia('(dynamic-range: high)').matches;
+
+    // Enable HDR canvas if supported and display is HDR
+    if (hdrDisplay && typeof elements.canvas.configureHighDynamicRange === 'function') {
+        try {
+            elements.canvas.configureHighDynamicRange({ mode: 'extended' });
+            canvasHDR = true;
+            console.log('Canvas HDR: extended mode enabled');
+        } catch (e) {
+            console.warn('Canvas HDR: configureHighDynamicRange failed:', e);
+        }
+    }
+
     try {
         gl = elements.canvas.getContext('webgl2', {
             premultipliedAlpha: false,
             preserveDrawingBuffer: true,
+            colorSpace: canvasHDR ? 'display-p3' : 'srgb',
         });
+        if (gl && canvasHDR && gl.drawingBufferColorSpace !== undefined) {
+            gl.drawingBufferColorSpace = 'display-p3';
+            console.log('WebGL2: display-p3 color space enabled');
+        }
     } catch (_) {
         gl = null;
+    }
+    // Fallback without extended color space
+    if (!gl) {
+        canvasHDR = false;
+        try {
+            gl = elements.canvas.getContext('webgl2', {
+                premultipliedAlpha: false,
+                preserveDrawingBuffer: true,
+            });
+        } catch (_) {
+            gl = null;
+        }
     }
     if (!gl) return false;
 
@@ -190,9 +224,16 @@ async function initWasm() {
         showLoading(false);
         const defaultBpp = parseInt(elements.bitsPerPixelInput.value, 10);
         const sz = wasmModule.get_image_size(defaultBpp);
-        const mode = hasWebGL2 ? 'WebGL2 HDR' : 'Canvas 2D SDR';
+        let mode;
+        if (hasWebGL2 && canvasHDR) {
+            mode = 'WebGL2 HDR';
+        } else if (hasWebGL2) {
+            mode = 'WebGL2 SDR';
+        } else {
+            mode = 'Canvas 2D SDR';
+        }
         showInfo(`WASM loaded. Renderer: ${mode}. Image: ${sz}x${sz}`);
-        showRenderBadge(hasWebGL2);
+        showRenderBadge(hasWebGL2 ? (canvasHDR ? 'hdr' : 'webgl') : 'sdr');
 
         console.log('WASM module initialized successfully, WebGL2:', hasWebGL2);
     } catch (error) {
@@ -262,6 +303,26 @@ function readFileAsText(file) {
     });
 }
 
+async function fetchDataFromUrl(url) {
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+
+    // Decompress gzip if the URL ends in .gz or the response is gzip-encoded
+    const contentType = response.headers.get('content-type') || '';
+    const isGzip = url.endsWith('.gz') || contentType.includes('gzip');
+
+    if (isGzip && typeof DecompressionStream !== 'undefined') {
+        const ds = new DecompressionStream('gzip');
+        const decompressed = response.body.pipeThrough(ds);
+        const text = await new Response(decompressed).text();
+        return text;
+    }
+
+    return await response.text();
+}
+
 // ── Heatmap generation ───────────────────────────────────────────────────────
 
 function collectParams() {
@@ -273,7 +334,7 @@ function collectParams() {
         bitsPerPixel: parseInt(elements.bitsPerPixelInput.value, 10),
         accumulate: elements.accumulateCheckbox.checked,
         valueMode: elements.valueModeSelect.value,
-        separator: (dataSource === 'data' && separatorValue !== 'auto') ? separatorValue : null,
+        separator: ((dataSource === 'data' || dataSource === 'url') && separatorValue !== 'auto') ? separatorValue : null,
     };
 }
 
@@ -293,7 +354,9 @@ async function generateHeatmap() {
         let inputData;
         let infoLabel;
 
-        if (getSelectedDataSource() === 'asn') {
+        const dataSource = getSelectedDataSource();
+
+        if (dataSource === 'asn') {
             const asNumber = elements.asNumberInput.value.trim();
             if (!asNumber) throw new Error('Please enter an AS number');
 
@@ -302,6 +365,14 @@ async function generateHeatmap() {
             inputData = prefixes;
             infoLabel = `AS${asn} (${count} prefixes)`;
             showInfo(`Fetched ${count} IPv4 prefixes for AS${asn}. Generating heatmap...`);
+        } else if (dataSource === 'url') {
+            const url = elements.dataUrlInput.value.trim();
+            if (!url) throw new Error('Please enter a URL');
+
+            showInfo(`Fetching data from ${url}...`);
+            inputData = await fetchDataFromUrl(url);
+            infoLabel = new URL(url).pathname.split('/').pop() || 'remote data';
+            showInfo(`Fetched data from URL. Generating heatmap...`);
         } else {
             const file = elements.dataFile.files[0];
             const textareaValue = elements.dataTextarea.value.trim();
@@ -438,7 +509,7 @@ function downloadHDRJPEG() {
             cachedInputData, p.curveType, null, null,
             p.accumulate, p.bitsPerPixel,
             p.colourScale, p.valueMode, p.separator,
-            85
+            85, parseFloat(elements.exposureSlider.value)
         );
         const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
         const url = URL.createObjectURL(blob);
@@ -456,10 +527,24 @@ function downloadHDRJPEG() {
 
 // ── UI helpers ───────────────────────────────────────────────────────────────
 
-function showRenderBadge(isHDR) {
-    elements.renderBadge.classList.remove('hidden', 'hdr', 'sdr');
-    elements.renderBadge.classList.add(isHDR ? 'hdr' : 'sdr');
-    elements.renderBadge.textContent = isHDR ? 'HDR' : 'SDR';
+function showRenderBadge(mode) {
+    // mode: 'hdr' | 'webgl' | 'sdr'
+    const badge = elements.renderBadge;
+    badge.classList.remove('hidden', 'hdr', 'sdr', 'webgl');
+
+    if (mode === 'hdr') {
+        badge.classList.add('hdr');
+        badge.innerHTML = 'HDR';
+        badge.title = 'HDR display pipeline active (extended dynamic range)';
+    } else if (mode === 'webgl') {
+        badge.classList.add('webgl');
+        badge.innerHTML = 'SDR <a href="https://developer.chrome.com/blog/new-in-webgpu-139#enable_the_feature" target="_blank" title="How to enable HDR canvas in Chrome">(?)</a>';
+        badge.title = 'WebGL2 active but HDR canvas not available. On Chrome, enable chrome://flags/#enable-experimental-web-platform-features';
+    } else {
+        badge.classList.add('sdr');
+        badge.innerHTML = 'SDR';
+        badge.title = 'Canvas 2D fallback (WebGL2 not available)';
+    }
 }
 
 function showLoading(show) {
@@ -495,6 +580,7 @@ function updateDataSourceVisibility() {
     const source = getSelectedDataSource();
     elements.asnInputGroup.classList.toggle('hidden', source !== 'asn');
     elements.dataInputGroup.classList.toggle('hidden', source !== 'data');
+    elements.urlInputGroup.classList.toggle('hidden', source !== 'url');
 }
 
 elements.dataSourceRadios.forEach(radio => {
@@ -520,9 +606,10 @@ elements.downloadHdrBtn.addEventListener('click', downloadHDRJPEG);
 
 // Allow Enter key to trigger generation
 elements.asNumberInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
-        generateHeatmap();
-    }
+    if (e.key === 'Enter') generateHeatmap();
+});
+elements.dataUrlInput.addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') generateHeatmap();
 });
 
 // Initialize WASM on page load
