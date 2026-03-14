@@ -2,6 +2,20 @@
 let wasmModule = null;
 let wasmReady = false;
 
+// WebGL2 state
+let gl = null;
+let glProgram = null;
+let glDataTexture = null;
+let glColormapTexture = null;
+let glVao = null;
+
+// Cached state for re-rendering without recomputation
+let cachedFloatData = null;
+let cachedColormapData = null;
+let cachedImageSize = 0;
+let cachedInputData = null;
+let cachedParams = null;
+
 const elements = {
     asNumberInput: document.getElementById('as-number'),
     curveTypeSelect: document.getElementById('curve-type'),
@@ -11,6 +25,7 @@ const elements = {
     valueModeSelect: document.getElementById('value-mode'),
     generateBtn: document.getElementById('generate-btn'),
     downloadBtn: document.getElementById('download-btn'),
+    downloadHdrBtn: document.getElementById('download-hdr-btn'),
     canvas: document.getElementById('heatmap-canvas'),
     canvasContainer: document.getElementById('canvas-container'),
     loadingDiv: document.getElementById('loading'),
@@ -23,24 +38,163 @@ const elements = {
     dataFile: document.getElementById('data-file'),
     dataTextarea: document.getElementById('data-textarea'),
     separatorSelect: document.getElementById('separator'),
+    exposureSlider: document.getElementById('exposure-slider'),
+    exposureValue: document.getElementById('exposure-value'),
+    exposureControl: document.getElementById('exposure-control'),
+    renderBadge: document.getElementById('render-badge'),
 };
+
+// ── WebGL2 setup ─────────────────────────────────────────────────────────────
+
+const VERT_SRC = `#version 300 es
+in vec2 a_position;
+out vec2 v_texCoord;
+void main() {
+    gl_Position = vec4(a_position, 0.0, 1.0);
+    v_texCoord = a_position * 0.5 + 0.5;
+    v_texCoord.y = 1.0 - v_texCoord.y; // Y-flip
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_texCoord;
+out vec4 fragColor;
+uniform sampler2D u_dataTexture;
+uniform sampler2D u_colormapTexture;
+uniform float u_exposure;
+
+void main() {
+    float value = texture(u_dataTexture, v_texCoord).r;
+    if (value < 0.0) { fragColor = vec4(0.0); return; }
+    float exposed = clamp(value * u_exposure, 0.0, 1.0);
+    vec4 color = texture(u_colormapTexture, vec2(exposed, 0.5));
+    // Reinhard tone mapping
+    vec3 mapped = color.rgb / (color.rgb + vec3(1.0));
+    fragColor = vec4(mapped, color.a);
+}`;
+
+function initWebGL2() {
+    try {
+        gl = elements.canvas.getContext('webgl2', {
+            premultipliedAlpha: false,
+            preserveDrawingBuffer: true,
+        });
+    } catch (_) {
+        gl = null;
+    }
+    if (!gl) return false;
+
+    // Compile shaders
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) { gl = null; return false; }
+
+    glProgram = gl.createProgram();
+    gl.attachShader(glProgram, vs);
+    gl.attachShader(glProgram, fs);
+    gl.linkProgram(glProgram);
+    if (!gl.getProgramParameter(glProgram, gl.LINK_STATUS)) {
+        console.error('Shader link error:', gl.getProgramInfoLog(glProgram));
+        gl = null;
+        return false;
+    }
+
+    // Fullscreen quad VAO
+    const positions = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+    glVao = gl.createVertexArray();
+    gl.bindVertexArray(glVao);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(glProgram, 'a_position');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    return true;
+}
+
+function compileShader(gl, type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error('Shader compile error:', gl.getShaderInfoLog(s));
+        gl.deleteShader(s);
+        return null;
+    }
+    return s;
+}
+
+function renderHDR(floatData, colormapData, imageSize, exposure) {
+    elements.canvas.width = imageSize;
+    elements.canvas.height = imageSize;
+    gl.viewport(0, 0, imageSize, imageSize);
+    gl.useProgram(glProgram);
+
+    // Data texture (R32F)
+    if (!glDataTexture) glDataTexture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glDataTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, imageSize, imageSize, 0,
+        gl.RED, gl.FLOAT, floatData);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Colormap texture (256x1 RGBA8)
+    if (!glColormapTexture) glColormapTexture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, glColormapTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0,
+        gl.RGBA, gl.UNSIGNED_BYTE, colormapData);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Uniforms
+    gl.uniform1i(gl.getUniformLocation(glProgram, 'u_dataTexture'), 0);
+    gl.uniform1i(gl.getUniformLocation(glProgram, 'u_colormapTexture'), 1);
+    gl.uniform1f(gl.getUniformLocation(glProgram, 'u_exposure'), exposure);
+
+    // Draw
+    gl.bindVertexArray(glVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+}
+
+// ── WASM init ────────────────────────────────────────────────────────────────
 
 async function initWasm() {
     try {
         showLoading(true);
         hideError();
 
-        const { default: init, generate_heatmap, get_image_size } = await import('./pkg/ip_heatmap.js');
-        await init();
+        const wasm = await import('./pkg/ip_heatmap.js');
+        await wasm.default();
 
-        wasmModule = { generate_heatmap, get_image_size };
+        wasmModule = {
+            generate_heatmap: wasm.generate_heatmap,
+            generate_heatmap_float: wasm.generate_heatmap_float,
+            get_colormap: wasm.get_colormap,
+            generate_heatmap_jpeg_hdr: wasm.generate_heatmap_jpeg_hdr,
+            get_image_size: wasm.get_image_size,
+        };
         wasmReady = true;
+
+        // Try WebGL2
+        const hasWebGL2 = initWebGL2();
 
         showLoading(false);
         const defaultBpp = parseInt(elements.bitsPerPixelInput.value, 10);
-        showInfo(`WASM module loaded. Image size: ${wasmModule.get_image_size(defaultBpp)}x${wasmModule.get_image_size(defaultBpp)}`);
+        const sz = wasmModule.get_image_size(defaultBpp);
+        const mode = hasWebGL2 ? 'WebGL2 HDR' : 'Canvas 2D SDR';
+        showInfo(`WASM loaded. Renderer: ${mode}. Image: ${sz}x${sz}`);
+        showRenderBadge(hasWebGL2);
 
-        console.log('WASM module initialized successfully');
+        console.log('WASM module initialized successfully, WebGL2:', hasWebGL2);
     } catch (error) {
         showLoading(false);
         showError(`Failed to load WASM module: ${error.message}. Make sure to build with 'wasm-pack build --target web --out-dir www/pkg'`);
@@ -48,10 +202,10 @@ async function initWasm() {
     }
 }
 
-async function fetchASPrefixes(asn) {
-    // Remove 'AS' prefix if present
-    const asnNumber = asn.replace(/^AS/i, '');
+// ── Data fetching ────────────────────────────────────────────────────────────
 
+async function fetchASPrefixes(asn) {
+    const asnNumber = asn.replace(/^AS/i, '');
     const url = `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS${asnNumber}`;
 
     try {
@@ -61,21 +215,18 @@ async function fetchASPrefixes(asn) {
         }
 
         const data = await response.json();
-
         if (!data.data || !data.data.prefixes) {
             throw new Error('Invalid response format from RIPEstat API');
         }
 
         const prefixes = data.data.prefixes;
-
         if (prefixes.length === 0) {
             throw new Error(`No prefixes found for AS${asnNumber}`);
         }
 
-        // Extract IPv4 prefixes only
         const ipv4Prefixes = prefixes
             .map(p => p.prefix)
-            .filter(prefix => !prefix.includes(':')) // Filter out IPv6
+            .filter(prefix => !prefix.includes(':'))
             .join('\n');
 
         if (!ipv4Prefixes) {
@@ -111,6 +262,21 @@ function readFileAsText(file) {
     });
 }
 
+// ── Heatmap generation ───────────────────────────────────────────────────────
+
+function collectParams() {
+    const dataSource = getSelectedDataSource();
+    const separatorValue = elements.separatorSelect.value;
+    return {
+        curveType: elements.curveTypeSelect.value,
+        colourScale: elements.colourScaleSelect.value,
+        bitsPerPixel: parseInt(elements.bitsPerPixelInput.value, 10),
+        accumulate: elements.accumulateCheckbox.checked,
+        valueMode: elements.valueModeSelect.value,
+        separator: (dataSource === 'data' && separatorValue !== 'auto') ? separatorValue : null,
+    };
+}
+
 async function generateHeatmap() {
     if (!wasmReady) {
         showError('WASM module not loaded yet. Please wait...');
@@ -123,23 +289,13 @@ async function generateHeatmap() {
     elements.canvasContainer.classList.add('hidden');
 
     try {
-        const curveType = elements.curveTypeSelect.value;
-        const colourScale = elements.colourScaleSelect.value;
-        const bitsPerPixel = parseInt(elements.bitsPerPixelInput.value, 10);
-        const accumulate = elements.accumulateCheckbox.checked;
-        const valueMode = elements.valueModeSelect.value;
-        const dataSource = getSelectedDataSource();
-        const separatorValue = elements.separatorSelect.value;
-        const separator = (dataSource === 'data' && separatorValue !== 'auto') ? separatorValue : null;
-
+        const params = collectParams();
         let inputData;
         let infoLabel;
 
-        if (dataSource === 'asn') {
+        if (getSelectedDataSource() === 'asn') {
             const asNumber = elements.asNumberInput.value.trim();
-            if (!asNumber) {
-                throw new Error('Please enter an AS number');
-            }
+            if (!asNumber) throw new Error('Please enter an AS number');
 
             showInfo('Fetching prefixes from RIPEstat API...');
             const { prefixes, count, asn } = await fetchASPrefixes(asNumber);
@@ -159,25 +315,44 @@ async function generateHeatmap() {
             } else {
                 throw new Error('Please upload a file or paste data');
             }
-
             showInfo('Generating heatmap...');
         }
 
-        // Generate heatmap using WASM
-        const rgbaData = wasmModule.generate_heatmap(
-            inputData,
-            curveType,
-            null, // min_value
-            null, // max_value
-            accumulate,
-            bitsPerPixel,
-            colourScale,
-            valueMode,
-            separator
-        );
+        cachedInputData = inputData;
+        cachedParams = params;
+        cachedImageSize = wasmModule.get_image_size(params.bitsPerPixel);
 
-        // Render to canvas
-        renderToCanvas(rgbaData);
+        if (gl) {
+            // WebGL2 path: get float data + colormap, render with shader
+            cachedFloatData = new Float32Array(
+                wasmModule.generate_heatmap_float(
+                    inputData, params.curveType, null, null,
+                    params.accumulate, params.bitsPerPixel,
+                    params.colourScale, params.valueMode, params.separator
+                )
+            );
+
+            cachedColormapData = new Uint8Array(
+                wasmModule.get_colormap(params.colourScale, params.valueMode)
+            );
+
+            const exposure = parseFloat(elements.exposureSlider.value);
+            renderHDR(cachedFloatData, cachedColormapData, cachedImageSize, exposure);
+
+            elements.exposureControl.classList.remove('hidden');
+            elements.downloadHdrBtn.classList.remove('hidden');
+        } else {
+            // Canvas 2D fallback
+            const rgbaData = wasmModule.generate_heatmap(
+                inputData, params.curveType, null, null,
+                params.accumulate, params.bitsPerPixel,
+                params.colourScale, params.valueMode, params.separator
+            );
+            renderToCanvas2D(rgbaData);
+
+            elements.exposureControl.classList.add('hidden');
+            elements.downloadHdrBtn.classList.add('hidden');
+        }
 
         showProcessing(false);
         elements.canvasContainer.classList.remove('hidden');
@@ -190,25 +365,49 @@ async function generateHeatmap() {
     }
 }
 
-function renderToCanvas(rgbaData) {
+function renderToCanvas2D(rgbaData) {
     const bitsPerPixel = parseInt(elements.bitsPerPixelInput.value, 10);
     const imageSize = wasmModule.get_image_size(bitsPerPixel);
 
-    // Resize canvas to match the image dimensions
     elements.canvas.width = imageSize;
     elements.canvas.height = imageSize;
 
     const ctx = elements.canvas.getContext('2d');
-
-    // Create ImageData from the RGBA byte array
     const imageData = new ImageData(
         new Uint8ClampedArray(rgbaData),
         imageSize,
         imageSize
     );
-
-    // Draw to canvas
     ctx.putImageData(imageData, 0, 0);
+}
+
+// ── Live controls (no WASM re-computation) ───────────────────────────────────
+
+elements.exposureSlider.addEventListener('input', () => {
+    const exposure = parseFloat(elements.exposureSlider.value);
+    elements.exposureValue.textContent = exposure.toFixed(2);
+    if (gl && cachedFloatData && cachedColormapData) {
+        renderHDR(cachedFloatData, cachedColormapData, cachedImageSize, exposure);
+    }
+});
+
+// Instant colormap switching (WebGL2 only)
+elements.colourScaleSelect.addEventListener('change', () => {
+    if (!gl || !cachedFloatData || !wasmReady) return;
+    const colourScale = elements.colourScaleSelect.value;
+    const valueMode = elements.valueModeSelect.value;
+    cachedColormapData = new Uint8Array(
+        wasmModule.get_colormap(colourScale, valueMode)
+    );
+    const exposure = parseFloat(elements.exposureSlider.value);
+    renderHDR(cachedFloatData, cachedColormapData, cachedImageSize, exposure);
+});
+
+// ── Downloads ────────────────────────────────────────────────────────────────
+
+function getDownloadLabel() {
+    const asNumber = elements.asNumberInput.value.trim().replace(/^AS/i, '');
+    return getSelectedDataSource() === 'asn' ? `AS${asNumber}` : 'custom';
 }
 
 function downloadPNG() {
@@ -216,10 +415,8 @@ function downloadPNG() {
         elements.canvas.toBlob((blob) => {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
-            const asNumber = elements.asNumberInput.value.trim().replace(/^AS/i, '');
-            const label = getSelectedDataSource() === 'asn' ? `AS${asNumber}` : 'custom';
             a.href = url;
-            a.download = `heatmap-${label}-${Date.now()}.png`;
+            a.download = `heatmap-${getDownloadLabel()}-${Date.now()}.png`;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
@@ -228,6 +425,41 @@ function downloadPNG() {
     } catch (error) {
         showError(`Failed to download PNG: ${error.message}`);
     }
+}
+
+function downloadHDRJPEG() {
+    if (!cachedInputData || !cachedParams) {
+        showError('Generate a heatmap first');
+        return;
+    }
+    try {
+        const p = cachedParams;
+        const jpegBytes = wasmModule.generate_heatmap_jpeg_hdr(
+            cachedInputData, p.curveType, null, null,
+            p.accumulate, p.bitsPerPixel,
+            p.colourScale, p.valueMode, p.separator,
+            85
+        );
+        const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `heatmap-${getDownloadLabel()}-${Date.now()}-hdr.jpg`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    } catch (error) {
+        showError(`Failed to generate HDR JPEG: ${error.message}`);
+    }
+}
+
+// ── UI helpers ───────────────────────────────────────────────────────────────
+
+function showRenderBadge(isHDR) {
+    elements.renderBadge.classList.remove('hidden', 'hdr', 'sdr');
+    elements.renderBadge.classList.add(isHDR ? 'hdr' : 'sdr');
+    elements.renderBadge.textContent = isHDR ? 'HDR' : 'SDR';
 }
 
 function showLoading(show) {
@@ -284,6 +516,7 @@ elements.dataFile.addEventListener('change', () => {
 // Event listeners
 elements.generateBtn.addEventListener('click', generateHeatmap);
 elements.downloadBtn.addEventListener('click', downloadPNG);
+elements.downloadHdrBtn.addEventListener('click', downloadHDRJPEG);
 
 // Allow Enter key to trigger generation
 elements.asNumberInput.addEventListener('keypress', (e) => {

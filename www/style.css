@@ -265,6 +265,48 @@ main {
 
 .canvas-controls {
     margin-top: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+
+.render-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 4px;
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.render-badge.hdr {
+    background: #ff9800;
+    color: #fff;
+}
+
+.render-badge.sdr {
+    background: #9e9e9e;
+    color: #fff;
+}
+
+.exposure-group {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+}
+
+.exposure-group label {
+    white-space: nowrap;
+    font-weight: 600;
+    color: #555;
+    font-size: 0.9rem;
+}
+
+.exposure-group input[type="range"] {
+    width: 160px;
 }
 
 footer {

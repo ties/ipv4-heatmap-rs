@@ -1,6 +1,11 @@
 use anyhow::{Context, Result, anyhow};
 use colorous::Gradient;
 use image::{ImageBuffer, RgbaImage, Rgba};
+use jpegli::encoder::{ChromaSubsampling, EncoderConfig, Unstoppable};
+use jpegli::ultrahdr::{
+    self, GainMapConfig, ToneMapConfig, UhdrColorGamut, UhdrColorTransfer, UhdrPixelFormat,
+    UhdrRawImage,
+};
 use std::io::BufRead;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -75,6 +80,15 @@ const CATEGORICAL_PALETTE: [[u8; 3]; 8] = [
     [191, 91, 23],    // brown
     [102, 102, 102],  // gray
 ];
+
+/// Convert an sRGB component (0.0–1.0) to linear light.
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 pub struct Heatmap {
     buffer: Vec<Vec<i32>>,
@@ -392,11 +406,161 @@ impl Heatmap {
         Ok(image)
     }
 
+    /// Returns one f32 per pixel: domain-scaled value in [0.0, 1.0], or -1.0 for no-data.
+    /// For categorical mode: category index as float, or -1.0 for no-data.
+    pub fn get_float_data(&self) -> Result<Vec<f32>> {
+        let image_size = self.image_size();
+        let total = (image_size * image_size) as usize;
+        let mut float_data = Vec::with_capacity(total);
+
+        match self.value_mode {
+            ValueMode::Categorical => {
+                for y in 0..image_size {
+                    for x in 0..image_size {
+                        let value = self.buffer[y as usize][x as usize];
+                        if value < 0 {
+                            float_data.push(-1.0);
+                        } else {
+                            float_data.push(value as f32);
+                        }
+                    }
+                }
+            }
+            ValueMode::Raw | ValueMode::Scaled => {
+                let domain = self.calculate_domain().map_err(|e| anyhow!(e))?;
+                for y in 0..image_size {
+                    for x in 0..image_size {
+                        let value = self.buffer[y as usize][x as usize];
+                        if let Some(scaled) = domain.scale(value.into()) {
+                            float_data.push(scaled as f32);
+                        } else {
+                            float_data.push(-1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(float_data)
+    }
+
+    /// Returns 256-entry RGBA colormap (1024 bytes).
+    /// Samples the current colorous gradient at 256 evenly-spaced points.
+    /// In categorical mode, repeats the 8-entry palette.
+    pub fn get_colormap_rgba(&self) -> Vec<u8> {
+        let mut colormap = Vec::with_capacity(256 * 4);
+        match self.value_mode {
+            ValueMode::Categorical => {
+                for i in 0..256 {
+                    let [r, g, b] = CATEGORICAL_PALETTE[i % CATEGORICAL_PALETTE.len()];
+                    colormap.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            ValueMode::Raw | ValueMode::Scaled => {
+                for i in 0..256 {
+                    let t = i as f64 / 255.0;
+                    let (r, g, b) = self.colour_scale.eval_continuous(t).as_tuple();
+                    colormap.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+        colormap
+    }
+
+    /// Encode an Ultra HDR JPEG: SDR base image + HDR gain map.
+    ///
+    /// Constructs a linear-light HDR image by boosting the SDR colours according to
+    /// each pixel's float intensity, then uses `jpegli::ultrahdr::encode_ultrahdr`
+    /// to produce the final file with embedded gain map.
+    pub fn encode_ultrahdr_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+        let image_size = self.image_size();
+        let float_data = self.get_float_data()?;
+        let rgba_data = self.get_rgba_data()?;
+
+        // Build linear-light RGBA f32 HDR image.
+        // For each pixel: convert sRGB to linear, then boost by (1 + value * 3)
+        let pixel_count = (image_size * image_size) as usize;
+        let mut hdr_f32 = Vec::with_capacity(pixel_count * 4 * 4); // 4 channels, 4 bytes each
+        for i in 0..pixel_count {
+            let r = srgb_to_linear(rgba_data[i * 4] as f32 / 255.0);
+            let g = srgb_to_linear(rgba_data[i * 4 + 1] as f32 / 255.0);
+            let b = srgb_to_linear(rgba_data[i * 4 + 2] as f32 / 255.0);
+            let a = rgba_data[i * 4 + 3] as f32 / 255.0;
+
+            let fv = float_data[i];
+            let boost = if fv < 0.0 { 1.0 } else { 1.0 + fv * 3.0 };
+
+            hdr_f32.extend_from_slice(&(r * boost).to_le_bytes());
+            hdr_f32.extend_from_slice(&(g * boost).to_le_bytes());
+            hdr_f32.extend_from_slice(&(b * boost).to_le_bytes());
+            hdr_f32.extend_from_slice(&a.to_le_bytes());
+        }
+
+        let hdr_image = UhdrRawImage::from_data(
+            image_size,
+            image_size,
+            UhdrPixelFormat::Rgba32F,
+            UhdrColorGamut::Bt709,
+            UhdrColorTransfer::Linear,
+            hdr_f32,
+        )
+        .map_err(|e| anyhow!("Failed to create HDR image: {}", e))?;
+
+        let gain_config = GainMapConfig {
+            max_content_boost: 4.0,
+            hdr_capacity_max: 4.0,
+            scale_factor: 1,
+            ..GainMapConfig::default()
+        };
+
+        let encoder_config =
+            EncoderConfig::ycbcr(quality, ChromaSubsampling::Quarter).progressive(true);
+
+        let jpeg = ultrahdr::encode_ultrahdr(
+            &hdr_image,
+            &gain_config,
+            &ToneMapConfig::default(),
+            &encoder_config,
+            75.0,
+            Unstoppable,
+        )
+        .map_err(|e| anyhow!("Failed to encode Ultra HDR JPEG: {}", e))?;
+
+        Ok(jpeg)
+    }
+
     pub fn save(&self, filename: &str) -> Result<(), anyhow::Error> {
-        let image = self.create_image().map_err(|err| anyhow!(err))?;
-        image
-            .save(filename)
-            .context(format!("Failed to save image to {}", filename))
+        let ext = std::path::Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        match ext.as_str() {
+            "jpg" | "jpeg" => {
+                let jpeg_bytes = self.encode_ultrahdr_jpeg(85)?;
+                std::fs::write(filename, jpeg_bytes)
+                    .context(format!("Failed to write JPEG to {}", filename))?;
+            }
+            "png" => {
+                let image = self.create_image().map_err(|err| anyhow!(err))?;
+                image
+                    .save(filename)
+                    .context(format!("Failed to save image to {}", filename))?;
+            }
+            _ => {
+                log::warn!(
+                    "Unrecognized extension '{}', defaulting to PNG",
+                    ext
+                );
+                let image = self.create_image().map_err(|err| anyhow!(err))?;
+                image
+                    .save(filename)
+                    .context(format!("Failed to save image to {}", filename))?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -551,5 +715,55 @@ mod tests {
             }
             prev_size = Some(size);
         }
+    }
+
+    #[test]
+    fn test_float_data_length() {
+        let mut hm = make_heatmap(24);
+        hm.process_input_from_string("10.0.0.0/8 1\n").unwrap();
+        let data = hm.get_float_data().unwrap();
+        // bpp=24 → 16x16 = 256 floats
+        assert_eq!(data.len(), 16 * 16);
+    }
+
+    #[test]
+    fn test_float_data_range() {
+        let mut hm = make_heatmap(24);
+        hm.process_input_from_string("10.0.0.0/8 1\n192.168.0.0/16 5\n").unwrap();
+        let data = hm.get_float_data().unwrap();
+        for (i, &v) in data.iter().enumerate() {
+            assert!(
+                v == -1.0 || (v >= 0.0 && v <= 1.0),
+                "float_data[{}] = {} is out of range [-1.0, 0.0–1.0]",
+                i, v
+            );
+        }
+    }
+
+    #[test]
+    fn test_colormap_length() {
+        let hm = make_heatmap(24);
+        let cmap = hm.get_colormap_rgba();
+        assert_eq!(cmap.len(), 256 * 4);
+    }
+
+    #[test]
+    fn test_colormap_alpha() {
+        let hm = make_heatmap(24);
+        let cmap = hm.get_colormap_rgba();
+        for i in 0..256 {
+            assert_eq!(cmap[i * 4 + 3], 255, "alpha at index {} should be 255", i);
+        }
+    }
+
+    #[test]
+    fn test_ultrahdr_jpeg_valid() {
+        let mut hm = make_heatmap(24);
+        hm.process_input_from_string("10.0.0.0/8 1\n192.168.0.0/16 5\n").unwrap();
+        let jpeg = hm.encode_ultrahdr_jpeg(85).unwrap();
+        // JPEG SOI marker
+        assert!(jpeg.len() > 2, "JPEG output too short");
+        assert_eq!(jpeg[0], 0xFF, "Missing JPEG SOI byte 0");
+        assert_eq!(jpeg[1], 0xD8, "Missing JPEG SOI byte 1");
     }
 }
