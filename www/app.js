@@ -41,6 +41,7 @@ const elements = {
     separatorSelect: document.getElementById('separator'),
     urlInputGroup: document.getElementById('url-input-group'),
     dataUrlInput: document.getElementById('data-url'),
+    separatorGroup: document.getElementById('separator-group'),
     exposureSlider: document.getElementById('exposure-slider'),
     exposureValue: document.getElementById('exposure-value'),
     exposureControl: document.getElementById('exposure-control'),
@@ -581,6 +582,7 @@ function updateDataSourceVisibility() {
     elements.asnInputGroup.classList.toggle('hidden', source !== 'asn');
     elements.dataInputGroup.classList.toggle('hidden', source !== 'data');
     elements.urlInputGroup.classList.toggle('hidden', source !== 'url');
+    elements.separatorGroup.classList.toggle('hidden', source !== 'data' && source !== 'url');
 }
 
 elements.dataSourceRadios.forEach(radio => {
@@ -612,5 +614,6 @@ elements.dataUrlInput.addEventListener('keypress', (e) => {
     if (e.key === 'Enter') generateHeatmap();
 });
 
-// Initialize WASM on page load
+// Sync UI with browser-restored form state, then init WASM
+updateDataSourceVisibility();
 initWasm();

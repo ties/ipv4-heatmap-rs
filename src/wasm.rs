@@ -1,5 +1,5 @@
 use wasm_bindgen::prelude::*;
-use crate::{Heatmap, DomainType, ValueMode, image_size_for_bpp};
+use crate::{Heatmap, DomainType, ValueMode, image_size_for_bpp, colour_scale};
 use colorous;
 
 #[wasm_bindgen(start)]
@@ -49,12 +49,18 @@ fn build_heatmap(
         )));
     }
 
-    let gradient = parse_gradient(colour_scale)?;
+    let parsed = parse_scale(colour_scale)?;
 
     let value_mode: ValueMode = value_mode.parse()
         .map_err(|e: String| JsValue::from_str(&e))?;
 
     let sep_char = separator.and_then(|s| s.chars().next());
+
+    // Native scales need a placeholder gradient for Heatmap::new
+    let gradient = match &parsed {
+        ParsedScale::Gradient(g) => *g,
+        ParsedScale::Native(_) => &colorous::MAGMA,
+    };
 
     let mut heatmap = Heatmap::new(
         domain_type,
@@ -67,23 +73,38 @@ fn build_heatmap(
         sep_char,
     );
 
+    if let ParsedScale::Native(ns) = parsed {
+        heatmap.set_native_scale(ns);
+    }
+
     heatmap.process_input_from_string(input_data)
         .map_err(|e| JsValue::from_str(&format!("Failed to process input: {}", e)))?;
 
     Ok(heatmap)
 }
 
-fn parse_gradient(colour_scale: &str) -> Result<&'static colorous::Gradient, JsValue> {
+enum ParsedScale {
+    Gradient(&'static colorous::Gradient),
+    Native(colour_scale::ColourScale),
+}
+
+fn parse_scale(colour_scale: &str) -> Result<ParsedScale, JsValue> {
     match colour_scale.to_lowercase().as_str() {
-        "magma" => Ok(&colorous::MAGMA),
-        "inferno" => Ok(&colorous::INFERNO),
-        "plasma" => Ok(&colorous::PLASMA),
-        "viridis" => Ok(&colorous::VIRIDIS),
-        "cividis" => Ok(&colorous::CIVIDIS),
-        "turbo" => Ok(&colorous::TURBO),
-        "warm" => Ok(&colorous::WARM),
-        "cool" => Ok(&colorous::COOL),
-        _ => Err(JsValue::from_str(&format!("Invalid colour scale: {}. Supported: magma, inferno, plasma, viridis, cividis, turbo, warm, cool", colour_scale))),
+        "magma" => Ok(ParsedScale::Gradient(&colorous::MAGMA)),
+        "inferno" => Ok(ParsedScale::Gradient(&colorous::INFERNO)),
+        "plasma" => Ok(ParsedScale::Gradient(&colorous::PLASMA)),
+        "viridis" => Ok(ParsedScale::Gradient(&colorous::VIRIDIS)),
+        "cividis" => Ok(ParsedScale::Gradient(&colorous::CIVIDIS)),
+        "turbo" => Ok(ParsedScale::Gradient(&colorous::TURBO)),
+        "warm" => Ok(ParsedScale::Gradient(&colorous::WARM)),
+        "cool" => Ok(ParsedScale::Gradient(&colorous::COOL)),
+        "ember" => Ok(ParsedScale::Native(colour_scale::ColourScale::ember())),
+        "arctic" => Ok(ParsedScale::Native(colour_scale::ColourScale::arctic())),
+        "toxic" => Ok(ParsedScale::Native(colour_scale::ColourScale::toxic())),
+        _ => Err(JsValue::from_str(&format!(
+            "Invalid colour scale: {}. Supported: magma, inferno, plasma, viridis, cividis, turbo, warm, cool, ember, arctic, toxic",
+            colour_scale
+        ))),
     }
 }
 
@@ -135,13 +156,16 @@ pub fn generate_heatmap_float(
 /// Returns 256-entry RGBA colormap (1024 bytes) without needing input data.
 #[wasm_bindgen]
 pub fn get_colormap(colour_scale: &str, value_mode: &str) -> Result<Vec<u8>, JsValue> {
-    let gradient = parse_gradient(colour_scale)?;
+    let parsed = parse_scale(colour_scale)?;
     let vm: ValueMode = value_mode.parse()
         .map_err(|e: String| JsValue::from_str(&e))?;
 
-    // Build a dummy heatmap just to access get_colormap_rgba.
-    // This is cheap — no buffer allocation needed beyond the minimum.
-    let hm = Heatmap::new(
+    let gradient = match &parsed {
+        ParsedScale::Gradient(g) => *g,
+        ParsedScale::Native(_) => &colorous::MAGMA,
+    };
+
+    let mut hm = Heatmap::new(
         DomainType::Linear,
         None,
         None,
@@ -152,7 +176,43 @@ pub fn get_colormap(colour_scale: &str, value_mode: &str) -> Result<Vec<u8>, JsV
         None,
     );
 
+    if let ParsedScale::Native(ns) = parsed {
+        hm.set_native_scale(ns);
+    }
+
     Ok(hm.get_colormap_rgba())
+}
+
+/// Returns 256×3 HDR colormap as PQ-encoded Rec.2020 floats (768 floats).
+/// `hdr_boost` is the peak luminance ratio over SDR (e.g. 4.0 = 4× brighter).
+/// For native scales (ember, arctic, toxic), `hdr_boost` is ignored.
+#[wasm_bindgen]
+pub fn get_colormap_hdr(colour_scale: &str, value_mode: &str, hdr_boost: f32) -> Result<Vec<f32>, JsValue> {
+    let parsed = parse_scale(colour_scale)?;
+    let vm: ValueMode = value_mode.parse()
+        .map_err(|e: String| JsValue::from_str(&e))?;
+
+    let gradient = match &parsed {
+        ParsedScale::Gradient(g) => *g,
+        ParsedScale::Native(_) => &colorous::MAGMA,
+    };
+
+    let mut hm = Heatmap::new(
+        DomainType::Linear,
+        None,
+        None,
+        false,
+        32,
+        gradient,
+        vm,
+        None,
+    );
+
+    if let ParsedScale::Native(ns) = parsed {
+        hm.set_native_scale(ns);
+    }
+
+    Ok(hm.get_colormap_hdr(hdr_boost))
 }
 
 /// Returns complete Ultra HDR JPEG bytes for download.

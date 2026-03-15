@@ -1,6 +1,8 @@
 pub fn hilbert_d2xy(d: u64, order: u32) -> Option<(u32, u32)> {
     if order == 0 {
         return Some((0, 0));
+    } else if d >= (1u64 << (2 * order)) {
+        return None;
     }
 
     let n = 1u32 << order;
@@ -10,8 +12,8 @@ pub fn hilbert_d2xy(d: u64, order: u32) -> Option<(u32, u32)> {
 
     let mut s = 1u32;
     while s < n {
-        let rx = 1 & (t >> 1);
-        let ry = 1 & (t ^ rx);
+        let rx = (1 & (t >> 1)) as u32;
+        let ry = 1 & (t as u32 ^ rx);
 
         if ry == 0 {
             if rx == 1 {
@@ -20,13 +22,11 @@ pub fn hilbert_d2xy(d: u64, order: u32) -> Option<(u32, u32)> {
             }
 
             // Swap x and y
-            let temp = x;
-            x = y;
-            y = temp;
+            (x, y) = (y, x);
         }
 
-        x += s * rx as u32;
-        y += s * ry as u32;
+        x += s * rx;
+        y += s * ry;
         t >>= 2;
         s <<= 1;
     }
@@ -157,6 +157,12 @@ mod tests {
                 order
             );
         }
+    }
+
+    #[test]
+    fn test_hilbert_value_bound() {
+        assert_eq!(hilbert_d2xy(255, 4), Some((15, 0)));
+        assert_eq!(hilbert_d2xy(256, 4), None);
     }
 
     #[test]

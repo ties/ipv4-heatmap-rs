@@ -225,6 +225,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b94f61472cee1439c0b966b47e3aca9ae07e45d070759512cd390ea2bebc6675"
 
 [[package]]
+name = "colcon"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7542b659d6f8b4d8d1241e0814dd2a0eab9ea35b53b024915eec6737168359a"
+
+[[package]]
 name = "colorchoice"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -406,6 +412,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "colcon",
  "colorous",
  "console_error_panic_hook",
  "env_logger",

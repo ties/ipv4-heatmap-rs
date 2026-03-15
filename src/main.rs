@@ -5,8 +5,15 @@ use ip_heatmap::{Heatmap, DomainType, ValueMode};
 #[derive(Clone, Debug, ValueEnum)]
 pub enum ColourScale {
     Accessible,
+    Arctic,
     Cividis,
+    Ember,
+    Inferno,
     Magma,
+    Plasma,
+    Toxic,
+    Turbo,
+    Viridis,
 }
 
 #[derive(Parser)]
@@ -84,10 +91,19 @@ fn main() -> Result<()> {
 
     let output_file = args.output.clone();
     
-    // Select colour scale based on command line argument
-    let colour_scale = match args.colour_scale {
-        ColourScale::Accessible | ColourScale::Cividis => &colorous::CIVIDIS,
-        ColourScale::Magma => &colorous::MAGMA,
+    // Select colour scale based on command line argument.
+    // Native HDR scales (ember, arctic, toxic) have no colorous gradient —
+    // we use MAGMA as a placeholder and override with the native scale.
+    let (colour_scale, native_scale) = match args.colour_scale {
+        ColourScale::Accessible | ColourScale::Cividis => (&colorous::CIVIDIS, None),
+        ColourScale::Inferno => (&colorous::INFERNO, None),
+        ColourScale::Magma => (&colorous::MAGMA, None),
+        ColourScale::Plasma => (&colorous::PLASMA, None),
+        ColourScale::Turbo => (&colorous::TURBO, None),
+        ColourScale::Viridis => (&colorous::VIRIDIS, None),
+        ColourScale::Ember => (&colorous::MAGMA, Some(ip_heatmap::colour_scale::ColourScale::ember())),
+        ColourScale::Arctic => (&colorous::MAGMA, Some(ip_heatmap::colour_scale::ColourScale::arctic())),
+        ColourScale::Toxic => (&colorous::MAGMA, Some(ip_heatmap::colour_scale::ColourScale::toxic())),
     };
 
     // Handle backward compatibility with old log parameters
@@ -107,6 +123,9 @@ fn main() -> Result<()> {
         args.value_mode,
         None,
     );
+    if let Some(ns) = native_scale {
+        heatmap.set_native_scale(ns);
+    }
     heatmap.process_input()?;
     heatmap.save(&output_file, args.hdr_boost)?;
 
