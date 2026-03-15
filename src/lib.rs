@@ -223,7 +223,7 @@ impl Heatmap {
         let shift = self.bits_per_pixel as u32;
         let d = ip >> shift;
 
-        hilbert_d2xy(d as u64, hilbert_curve_order)
+        hilbert_d2xy(d as u64, hilbert_curve_order).ok()
     }
 
     fn paint_pixel(&mut self, x: u32, y: u32, value: i32) {

@@ -1,8 +1,8 @@
-pub fn hilbert_d2xy(d: u64, order: u32) -> Option<(u32, u32)> {
+pub fn hilbert_d2xy(d: u64, order: u32) -> Result<(u32, u32), &'static str> {
     if order == 0 {
-        return Some((0, 0));
+        return Ok((0, 0));
     } else if d >= (1u64 << (2 * order)) {
-        return None;
+        return Err("value out of bounds for hilbert curve order");
     }
 
     let n = 1u32 << order;
@@ -31,7 +31,7 @@ pub fn hilbert_d2xy(d: u64, order: u32) -> Option<(u32, u32)> {
         s <<= 1;
     }
 
-    Some((x, y))
+    Ok((x, y))
 }
 
 #[cfg(test)]
@@ -161,8 +161,8 @@ mod tests {
 
     #[test]
     fn test_hilbert_value_bound() {
-        assert_eq!(hilbert_d2xy(255, 4), Some((15, 0)));
-        assert_eq!(hilbert_d2xy(256, 4), None);
+        assert_eq!(hilbert_d2xy(255, 4), Ok((15, 0)));
+        assert_eq!(hilbert_d2xy(256, 4), Err("value out of bounds for hilbert curve order"));
     }
 
     #[test]
